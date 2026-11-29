@@ -35,17 +35,53 @@ export function errText(v, fallback = '') {
   return String(v);
 }
 
-// ─── Static catalog (no backend endpoint) ───
-// Async wrappers preserve a uniform component call-shape; the catalog ones
-// never touch the network (static import).
+// ─── Catalogue (D1, harvested from the Replicate API) ───
+// Served by GET /api/models rather than a bundled list, so the console covers
+// Replicate's real catalogue instead of a hand-curated subset. Fails soft to
+// the bundled seed in models.js so a database problem degrades to "small
+// catalogue" rather than an empty console.
 export async function fetchModels() {
-  return MODELS;
+  const res = await fetch(`${API}/api/models?limit=1200`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Models failed (${res.status})`));
+  const rows = Array.isArray(data) ? data : data.models;
+  return Array.isArray(rows) && rows.length ? rows : MODELS;
 }
 
+/** Re-harvest the Replicate catalog + input schemas into D1 (the Update button). */
+export async function syncCatalog() {
+  const res = await fetch(`${API}/api/sync`, { method: 'POST' });
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.message || data.error, `Sync failed (${res.status})`));
+  return data;
+}
+
+/** One model's row. Falls back to the bundled seed for ids not in D1. */
 export async function fetchModel(id) {
+  try {
+    const res = await fetch(`${API}/api/models?q=${encodeURIComponent(id)}&limit=5`);
+    const data = await json(res);
+    if (res.ok) {
+      const rows = Array.isArray(data) ? data : data.models;
+      const hit = (rows || []).find((m) => m.id === id);
+      if (hit) return hit;
+    }
+  } catch { /* fall through to the bundled seed */ }
   const m = getModel(id);
   if (!m) throw new Error(`Unknown model: ${id}`);
-  return m; // { id, name, group, group_of, category, version, official?, description, schema }
+  return m;
+}
+
+/** Real input schema from D1. Null when Replicate publishes none. */
+export async function fetchModelSchema(id) {
+  try {
+    const res = await fetch(`${API}/api/models/schema?id=${encodeURIComponent(id)}`);
+    const data = await json(res);
+    if (!res.ok) return null;
+    return (data && data.schema) || null;
+  } catch {
+    return null;
+  }
 }
 
 export async function fetchHealth() {
@@ -54,7 +90,10 @@ export async function fetchHealth() {
 }
 
 export async function submitGenerate({ modelId, params, enhancementId }) {
-  const model = getModel(modelId);
+  // Resolve through fetchModel (D1 first, bundled seed second) rather than
+  // getModel, or every model that exists only in the harvested catalogue
+  // would throw "Unknown model" the moment it was selected.
+  const model = await fetchModel(modelId);
   if (!model) throw new Error(`Unknown model: ${modelId}`);
   const route = submitRoute(model);
   const res = await fetch(`${API}${route.path}`, {
@@ -169,10 +208,15 @@ export async function saveLlmConfig(config) {
   }).catch(() => {});
 }
 
-// Streaming enhance — protocol: POST {rawPrompt, modelId, params} →
+// Streaming enhance — protocol: POST {rawPrompt, modelId, params, modality} →
 // SSE OpenAI-style chunks (choices[0].delta.content) + {history_id} event,
 // X-Provider-Used / X-Model-Used headers, JSON fallback {enhanced,…}.
-export async function streamEnhance({ rawPrompt, modelId, params, signal, onToken, onMeta }) {
+//
+// `modality` ('image' | 'video') is the client's own read of the selected
+// model's group, sent so the Worker does not have to guess. The Worker still
+// derives one and only honours an explicitly valid value, so an absent or
+// wrong value degrades to the derivation rather than breaking the call.
+export async function streamEnhance({ rawPrompt, modelId, params, modality, signal, onToken, onMeta }) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), 50000);
   const onAbort = () => ctrl.abort();
@@ -181,7 +225,12 @@ export async function streamEnhance({ rawPrompt, modelId, params, signal, onToke
     const res = await fetch(`${API}/api/enhance`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ rawPrompt, modelId, params }),
+      body: JSON.stringify({
+        rawPrompt,
+        modelId,
+        params,
+        ...(modality === 'image' || modality === 'video' ? { modality } : {}),
+      }),
       signal: ctrl.signal,
     });
     clearTimeout(timer);
@@ -251,16 +300,32 @@ export async function streamEnhance({ rawPrompt, modelId, params, signal, onToke
   }
 }
 
-// Add-from-URL: resolve an HF/CivitAI model-card URL to LoRA file(s).
-export async function resolveLoraUrl(url) {
-  const res = await fetch(`${API}/api/lora/resolve`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url }),
-  });
-  const data = await json(res);
-  if (!res.ok) throw new Error(errText(data.error, `Resolve failed (${res.status})`));
-  return data;
+// Add-from-URL: resolve an HF/CivitAI model-card URL (or direct .safetensors
+// file URL) to LoRA file(s). 60s client timeout so a dead CDN host fails
+// visibly instead of hanging the button.
+export async function resolveLoraUrl(url, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 60000;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onAbort = () => ctrl.abort();
+  opts.signal && opts.signal.addEventListener('abort', onAbort);
+  try {
+    const res = await fetch(`${API}/api/lora/resolve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: ctrl.signal,
+    });
+    const data = await json(res);
+    if (!res.ok) throw new Error(errText(data.error, `Resolve failed (${res.status})`));
+    return data;
+  } catch (e) {
+    if (e?.name === 'AbortError') throw new Error('Resolve timed out after 60s — the host may be unreachable or the CDN link expired');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+    opts.signal && opts.signal.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function fetchCustomLoras() {
@@ -285,6 +350,37 @@ export async function deleteCustomLora(id) {
   const res = await fetch(`${API}/api/loras/custom/${id}`, { method: 'DELETE' });
   const data = await json(res);
   if (!res.ok) throw new Error(errText(data.error, `Delete failed (${res.status})`));
+  return data;
+}
+
+// ─── Central LoRA repository (Phase A read-only) ───
+// Shared HISTORY tables; pre-migration DBs return {loras:[]} /
+// {verifications:[]} (200, never 500), so an empty array means
+// "no central data" and callers fall back to the baked seed.
+export async function fetchLoraLibrary() {
+  const res = await fetch(`${API}/api/loras/library`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Library failed (${res.status})`));
+  return Array.isArray(data.loras) ? data.loras : [];
+}
+
+export async function fetchLoraVerifications() {
+  const res = await fetch(`${API}/api/loras/verifications`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Verifications failed (${res.status})`));
+  return Array.isArray(data.verifications) ? data.verifications : [];
+}
+
+// K5 — LoRA↔model pairs proven by 4-5★ rated runs in shared HISTORY.
+// Returns the whole payload ({min_runs, min_solo, pairs, norm, scanned});
+// setRunEvidence picks the rows the Worker already flagged green. Returns null
+// (not []) when the endpoint is missing or unreachable, so the caller can tell
+// "no evidence" from "empty evidence" — both of which leave behaviour as it was.
+export async function fetchLoraEvidence() {
+  const res = await fetch(`${API}/api/loras/evidence`);
+  const data = await json(res);
+  if (!res.ok) throw new Error(errText(data.error, `Evidence failed (${res.status})`));
+  if (!data || typeof data !== 'object' || (!Array.isArray(data.pairs) && !Array.isArray(data.norm))) return null;
   return data;
 }
 
