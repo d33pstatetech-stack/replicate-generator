@@ -25,6 +25,14 @@ export function getParamType(name, spec = {}) {
   if (name === 'images_list' || (name.includes('image') && spec.type === 'array')) return 'image_array';
   if (spec.format === 'uri' || spec['x-format'] === 'uri' || name === 'image' || name === 'mask' || name === 'image_url') return 'image';
   if (name === 'last_image') return 'image';
+  // *_image / *_mask URL params without format: uri (same gap fixed in the
+  // muapi/wavespeed params.js). lora_url is returned above, so adapters only
+  // reaching here are non-lora by name; type-gated for numbers/booleans.
+  if (
+    /(_image|_images|_mask)$/.test(n) &&
+    !/(size|data|seed|count|search|autofix)$/.test(n) &&
+    t !== 'boolean' && t !== 'number' && t !== 'integer'
+  ) return spec.type === 'array' ? 'image_array' : 'image';
   if (spec.enum && spec.enum.length > 0) return 'select';
   if (spec.type === 'integer' && spec.minimum !== undefined && spec.maximum !== undefined) return 'range';
   if (spec.type === 'number' && spec.minimum !== undefined && spec.maximum !== undefined) return 'range';
