@@ -15,6 +15,8 @@
  *   * â†’ static assets (index.html)
  */
 
+import { RETRY_SECONDS, claimRefresh, releaseRefresh, writeCatalogDelta } from './catalog-delta.mjs';
+
 // /api/hf is deliberately ABSENT. /api/hf/file is the weight-fetch endpoint
 // that Replicate's own servers call without a session, so gating it here would
 // make it unreachable to the only caller that matters. It is reachable only
@@ -2086,19 +2088,41 @@ function replicateResolveNode(spec, components) {
 async function syncReplicateCatalog(env) {
   const { DB, REPLICATE_API_TOKEN } = env;
   if (!REPLICATE_API_TOKEN) return jsonResponse({ error: 'REPLICATE_API_TOKEN not configured on Worker' }, 500);
+  try {
+    if (!await claimRefresh(DB)) return jsonResponse({ error: 'Catalog refresh already running or completed within the last two hours.' }, 429,
+      { 'Retry-After': String(RETRY_SECONDS) });
+  } catch {
+    return jsonResponse({ error: 'Catalog refresh is unavailable because D1 could not record it. Existing models were kept.' }, 503);
+  }
+  let completed = false;
+  try {
+    const result = await refreshReplicateCatalog(DB, REPLICATE_API_TOKEN);
+    completed = result.ok;
+    return result;
+  } finally {
+    if (!completed) await releaseRefresh(DB);
+  }
+}
+
+async function refreshReplicateCatalog(DB, token) {
   const started = Date.now();
-  const headers = { Authorization: `Bearer ${REPLICATE_API_TOKEN}`, Accept: 'application/json' };
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json' };
+  const signal = AbortSignal.timeout(45_000);
   const upstream = async (p) => {
-    const r = await fetch(`https://api.replicate.com${p}`, { headers });
-    if (!r.ok) throw new Error(`${p} -> ${r.status} ${r.statusText}`);
+    const r = await fetch(`https://api.replicate.com${p}`, { headers, signal, redirect: 'manual' });
+    if (!r.ok) throw Object.assign(new Error(`${p} -> ${r.status}`), { status: r.status });
     return r.json();
   };
 
   let cols;
   try { cols = await upstream('/v1/collections'); }
   catch (e) { return jsonResponse({ error: 'Failed to fetch collections: ' + e.message }, 502); }
-  const slugs = (cols.results || []).map((c) => c.slug).filter(Boolean);
+  const slugs = (cols?.results || []).map((c) => c.slug).filter(Boolean);
+  if (!slugs.length || cols.next || slugs.length + REPLICATE_EXTRA_MODELS.length > 46) {
+    return jsonResponse({ error: 'Incomplete collection discovery; existing models were kept.' }, 502);
+  }
   const byName = new Map();
+  const preserve = [];
 
   // Private / not-yet-curated models first so a collection hit cannot shadow
   // the fuller record fetched by name.
@@ -2113,15 +2137,19 @@ async function syncReplicateCatalog(env) {
         schema: replicateInputSchema(m.latest_version),
         collections: new Set(['private-or-uncurated']),
       });
-    } catch { /* an extra model may be private/gone — skip it */ }
+    } catch (e) {
+      if (e.status !== 404) return jsonResponse({ error: 'Pinned model lookup failed; existing models were kept.' }, 502);
+      preserve.push(name);
+    }
   }
 
-  let failed = 0;
   for (const slug of slugs) {
     let body;
-    try { body = await upstream(`/v1/collections/${slug}`); }
-    catch { failed++; continue; }
-    for (const m of body.models || []) {
+    try { body = await upstream(`/v1/collections/${encodeURIComponent(slug)}`); }
+    catch { return jsonResponse({ error: 'Collection lookup failed; existing models were kept.' }, 502); }
+    if (!Array.isArray(body?.models) || body.next) return jsonResponse({ error: 'Incomplete collection; existing models were kept.' }, 502);
+    for (const m of body.models) {
+      if (!m?.owner || !m?.name) return jsonResponse({ error: 'Malformed model; existing models were kept.' }, 502);
       if (m.visibility && m.visibility !== 'public') continue;
       const full = `${m.owner}/${m.name}`;
       let rec = byName.get(full);
@@ -2160,49 +2188,14 @@ async function syncReplicateCatalog(env) {
       group_of: replicateGroupFrom(`${r.owner}/${r.repo}`, [...r.collections]),
     }))
     .sort((a, b) => b.run_count - a.run_count);
-  const withParams = models.filter((m) => m.schema).length;
-
-  // Atomic-ish rebuild: clear this provider's rows, then batch in the fresh
-  // set. Chunked so no single D1 batch is oversized.
-  const prevRow = await DB.prepare("SELECT COUNT(*) AS c FROM models WHERE provider='replicate'").first().catch(() => null);
-  const previous = prevRow ? Number(prevRow.c) || 0 : 0;
-  try {
-    await DB.prepare("DELETE FROM models WHERE provider='replicate'").run();
-    await DB.prepare('DELETE FROM replicate_model_schemas').run();
-    const stmts = [];
-    for (const m of models) {
-      stmts.push(
-        DB.prepare(
-          'INSERT INTO models (id, name, description, category, family, group_of, cost, cost_currency, dynamic_pricing, endpoint, playground_url, provider, run_count, is_official, version_id, updated_at) VALUES (?,?,?,?,?,?,0,?,0,?,?,?,?,?,?,datetime(\'now\'))'
-        ).bind(
-          m.name, m.name, m.description, (m.collections || [])[0] || '',
-          m.group_of, m.group_of, 'USD', `/v1/models/${m.name}/predictions`, m.url,
-          'replicate', m.run_count || 0, m.is_official ? 1 : 0, m.version,
-        ),
-      );
-      if (m.schema) {
-        stmts.push(
-          DB.prepare('INSERT INTO replicate_model_schemas (model_id, schema_json, updated_at) VALUES (?,?,datetime(\'now\'))')
-            .bind(m.name, JSON.stringify(m.schema)),
-        );
-      }
-    }
-    for (let i = 0; i < stmts.length; i += 50) await DB.batch(stmts.slice(i, i + 50));
-    await DB.prepare(
-      "INSERT OR REPLACE INTO replicate_catalog_meta (id, model_count, schema_count, official_count, source, generated_at) VALUES (1,?,?,?,?,datetime('now'))"
-    ).bind(models.length, withParams, models.filter((m) => m.is_official).length, 'replicate /v1/collections union + EXTRA_MODELS (runtime sync)').run();
-  } catch (e) {
-    return jsonResponse({ error: 'Catalog write failed: ' + (e && e.message ? e.message : 'unknown') }, 500);
-  }
-
+  let stats;
+  try { stats = await writeCatalogDelta(DB, models, preserve); }
+  catch (e) { return jsonResponse({ error: 'Catalog write failed: ' + (e?.message || 'unknown') }, 500); }
   return jsonResponse({
     ok: true,
-    total: models.length,
-    with_params: withParams,
-    added: models.length - previous,
-    previous,
+    ...stats,
     collections: slugs.length,
-    failed,
+    failed: 0,
     synced_at: new Date().toISOString(),
     took_ms: Date.now() - started,
   });
